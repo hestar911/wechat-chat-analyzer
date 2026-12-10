@@ -72,6 +72,12 @@
     return Number(n || 0).toLocaleString('zh-CN');
   }
 
+  /** 安全百分比（部分 / 总数），保留 1 位小数，总数为 0 时返回 0 */
+  function percent(part, total) {
+    if (!total) return 0;
+    return Math.round((part / total) * 1000) / 10;
+  }
+
   /** 安全取日期范围文本 */
   function rangeText(range) {
     if (!range) return '未识别到时间';

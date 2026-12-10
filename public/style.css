@@ -383,6 +383,8 @@ button { cursor: pointer; }
 
 /* 图表通用 */
 .chart { display: block; width: 100%; height: auto; overflow: visible; }
+/* 环形图为方形 viewBox，限制宽度避免随卡片宽度放大成巨环 */
+.donut-chart { max-width: 230px; margin: 0 auto; }
 .axis-label { font-size: 10px; fill: var(--text-3); }
 .gauge-value { font-size: 38px; font-weight: 750; fill: var(--text); }
 .gauge-unit { font-size: 12px; fill: var(--text-3); }
