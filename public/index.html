@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>恋爱分析 · 本地版</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">♥</span>
+        <div>
+          <div class="brand-title">恋爱分析</div>
+          <div class="brand-sub">微信聊天记录 · 本地智能解读</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="privacy-badge" title="数据仅在本机处理，不上传任何服务器">
+          <span class="lock">●</span> 纯本地 · 不联网
+        </span>
+        <button class="btn btn-ghost" id="btn-demo">体验演示</button>
+        <button class="btn btn-ghost" id="btn-wechat-top">提取微信记录</button>
+        <button class="btn btn-primary" id="btn-import-top">导入聊天记录</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- 左侧导入面板 -->
+      <aside class="sidebar">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>数据导入</h2>
+            <span class="step-tag">01</span>
+          </div>
+
+          <div class="dropzone" id="dropzone">
+            <div class="drop-icon">↥</div>
+            <div class="drop-title">拖拽聊天记录到这里</div>
+            <div class="drop-desc">或点击选择文件</div>
+            <div class="drop-formats">TXT / CSV / XLSX / HTML / JSON</div>
+          </div>
+
+          <div class="or-line"><span>或者</span></div>
+
+          <div class="paste-area">
+            <label for="paste-text">直接粘贴聊天内容</label>
+            <textarea id="paste-text" placeholder="将聊天记录粘贴到这里，例如：&#10;2024-03-15 20:13:45 小明&#10;今天过得怎么样？"></textarea>
+            <button class="btn btn-secondary btn-block" id="btn-paste">解析粘贴内容</button>
+          </div>
+
+          <button class="btn btn-ghost btn-block btn-sm" id="btn-sample-txt" style="margin-top:10px">下载 TXT 格式示例</button>
+
+          <details class="export-help">
+            <summary>如何从微信导出聊天记录？</summary>
+            <ol>
+              <li>微信电脑版打开目标聊天窗口</li>
+              <li>右键消息 → 多选 → 逐条合并转发到文件传输助手</li>
+              <li>也可直接全选复制，粘贴到上方输入框</li>
+            </ol>
+            <p class="tool-note">兼容第三方工具「留痕 WeChatMsg」「chatlog」导出的
+              TXT / CSV / JSON 文件，可直接拖入分析。
+              注意：此类工具涉及微信数据解密，存在合规风险
+              （chatlog 已于 2025-10 应微信官方要求下架），使用旧版副本需自行评估风险。</p>
+          </details>
+
+          <div class="privacy-note">
+            <strong>隐私说明</strong>
+            <p>所有文件只在本机浏览器与本地服务中处理，不上传、不联网。分析结束后原文不会写入磁盘。</p>
+          </div>
+        </section>
+
+        <section class="panel" id="source-panel" hidden>
+          <div class="panel-head">
+            <h2>当前数据</h2>
+            <span class="step-tag">02</span>
+          </div>
+          <div id="source-info" class="source-info"></div>
+          <button class="btn btn-secondary btn-block" id="btn-export-txt" style="margin-bottom:8px">导出聊天记录 TXT</button>
+          <button class="btn btn-ghost btn-block" id="btn-reset">清除数据</button>
+        </section>
+      </aside>
+
+      <!-- 主内容区 -->
+      <main class="content">
+        <!-- 空状态 -->
+        <div class="empty-state" id="empty-state">
+          <div class="empty-illustration">
+            <div class="bubble b1">♥</div>
+            <div class="bubble b2">···</div>
+            <div class="bubble b3">☺</div>
+          </div>
+          <h1>读懂你们的对话</h1>
+          <p>导入微信聊天记录，从互动模式、情绪趋势、时间习惯三个角度，<br>生成一份属于你们的关系分析报告。</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary btn-lg" id="btn-wechat-empty">♥ 一键提取微信聊天记录</button>
+            <button class="btn btn-secondary btn-lg" id="btn-import-empty">选择聊天记录文件</button>
+            <button class="btn btn-ghost btn-lg" id="btn-demo-empty">先看演示效果</button>
+          </div>
+          <div class="feature-row">
+            <div class="feature"><span>◈</span><b>互动模式</b><small>谁更主动 · 回复速度</small></div>
+            <div class="feature"><span>◈</span><b>情绪趋势</b><small>情感曲线 · 正负占比</small></div>
+            <div class="feature"><span>◈</span><b>时间习惯</b><small>活跃时段 · 聊天热力图</small></div>
+            <div class="feature"><span>◈</span><b>综合报告</b><small>亲密度 · 高频词 · 阶段</small></div>
+          </div>
+        </div>
+
+        <!-- 加载中 -->
+        <div class="loading-state" id="loading-state" hidden>
+          <div class="spinner"></div>
+          <h3 id="loading-title">正在解析聊天记录…</h3>
+          <p id="loading-desc">全部计算在本机完成，请稍候</p>
+        </div>
+
+        <!-- 分析结果 -->
+        <div class="result-state" id="result-state" hidden>
+          <nav class="tabs" id="tabs">
+            <button class="tab active" data-tab="overview">总览</button>
+            <button class="tab" data-tab="interaction">互动模式</button>
+            <button class="tab" data-tab="sentiment">情绪趋势</button>
+            <button class="tab" data-tab="temporal">时间习惯</button>
+            <button class="tab" data-tab="report">综合报告</button>
+            <div class="tabs-spacer"></div>
+            <button class="btn btn-secondary btn-sm" id="btn-export">导出报告</button>
+          </nav>
+          <div id="tab-content"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 隐藏的文件选择器 -->
+  <input type="file" id="file-input" accept=".txt,.csv,.tsv,.html,.htm,.xlsx,.xlsm,.json" hidden>
+
+  <!-- 微信一键提取向导 -->
+  <div class="modal-mask" id="wechat-modal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3>一键提取微信聊天记录</h3>
+        <button class="modal-close" id="wechat-close">×</button>
+      </div>
+      <p class="modal-sub">直接从本机微信 4.x 数据库提取，全程本地处理、不联网上传。
+        密钥从运行中的微信进程读取（只读扫描，全部在本机完成），要求微信处于登录状态；个别情况下可能弹出管理员确认框。</p>
+
+      <!-- 步骤状态 -->
+      <div class="wx-steps" id="wx-steps">
+        <div class="wx-step" id="wx-step-env">
+          <span class="dot"></span>
+          <div class="wx-step-text"><b>环境检测</b><small id="wx-env-text">正在检测…</small></div>
+        </div>
+        <div class="wx-step" id="wx-step-keys">
+          <span class="dot"></span>
+          <div class="wx-step-text"><b>提取密钥</b><small>读取微信内存中的数据库密钥</small></div>
+        </div>
+        <div class="wx-step" id="wx-step-decrypt">
+          <span class="dot"></span>
+          <div class="wx-step-text"><b>解密数据库</b><small>首次较慢，之后有缓存加速</small></div>
+        </div>
+      </div>
+
+      <div class="wx-actions" id="wx-actions">
+        <select id="wx-account" class="wx-select" hidden></select>
+        <button class="btn btn-primary" id="wx-btn-deps" hidden>安装依赖组件</button>
+        <button class="btn btn-primary" id="wx-btn-keys" hidden>提取密钥</button>
+        <button class="btn btn-secondary" id="wx-btn-contacts" hidden>读取会话列表</button>
+        <button class="btn btn-ghost btn-sm" id="wx-btn-rekeys" hidden>重新提取密钥</button>
+      </div>
+      <pre class="wx-log" id="wx-log" hidden></pre>
+
+      <!-- 会话列表 -->
+      <div class="wx-contacts" id="wx-contacts" hidden>
+        <div class="wx-search-row">
+          <input type="text" id="wx-search" class="wx-select" placeholder="搜索联系人 / 群名称…">
+        </div>
+        <div class="wx-contact-list" id="wx-contact-list"></div>
+      </div>
+
+      <p class="wx-note">仅提取你自己的微信数据用于本地分析；请勿用于他人账号或未经授权的设备。
+        密钥与解密缓存保存在本程序 output/wechat/ 目录下。</p>
+    </div>
+  </div>
+
+  <!-- 消息提示 -->
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

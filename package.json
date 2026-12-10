@@ -1,0 +1,13 @@
+{
+  "name": "lianai-analysis-desktop",
+  "version": "1.0.0",
+  "description": "纯本地微信聊天记录恋爱分析桌面程序",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "keywords": ["wechat", "chat-analysis", "relationship", "local"],
+  "license": "MIT",
+  "dependencies": {}
+}
