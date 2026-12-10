@@ -1,11 +1,13 @@
 /**
  * analyzer.js —— 本地聊天关系分析引擎
  *
- * 四大分析维度：
+ * 五大分析维度：
  *   A. 互动模式：消息量、主动发起率、回复速度、未回复率、消息长度
  *   B. 情绪趋势：每日情感曲线、正负中性占比、情绪极值、时段情绪
  *   C. 时间习惯：小时分布、星期分布、热力图、深夜比例、连续天数
  *   D. 综合报告：亲密度评分、高频词、关系阶段划分、关键信号
+ *   E. 深度洞察：对话动力学（开启/收尾/连发）、称呼爱称、早晚安、
+ *              吵架与甜蜜日、双方话题对比、消息类型、关系健康信号
  *
  * 所有计算均为纯函数式本地运算，不访问网络、不上传任何数据。
  */
@@ -561,6 +563,320 @@ function generateInsights(interaction, sentiment, temporal, intimacy, keywords) 
 }
 
 // ============================================================================
+// E. 深度洞察：对话动力学 / 称呼 / 问候 / 情绪事件 / 话题对比 / 消息类型
+// ============================================================================
+
+/** 常见爱称词表（按出现次数统计，谁的语气里爱称多一目了然） */
+const PET_NAMES = [
+  '宝贝', '宝宝', '老婆', '老公', '亲爱的', '媳妇', '媳妇儿',
+  '哥哥', '姐姐', '小可爱', '小宝贝', '小笨蛋', '笨蛋', '傻瓜', '猪猪',
+  'darling', 'honey', 'babe', '亲爱的'
+];
+
+/** 早晚安问候词表（识别谁在说早安 / 谁在说晚安） */
+const GREETINGS = {
+  morning: ['早安', '早上好', '早呀', '早哦', 'good morning', 'morning'],
+  night: ['晚安', 'good night', '睡觉吧']
+};
+
+/** 微信常见消息类型的中文名映射 */
+const TYPE_LABELS = {
+  text: '文字', image: '图片', voice: '语音', video: '视频',
+  sticker: '表情包', emoji: '表情', link: '链接卡片', file: '文件',
+  redpacket: '红包', transfer: '转账', system: '系统消息', other: '其他'
+};
+
+/** 转义正则特殊字符（爱称里可能含英文字符，避免误伤） */
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 深度洞察主函数。
+ * @param {Array} messages 已做情感标注的消息数组
+ * @param {Object} interaction 互动模式结果（复用其统计指标生成健康信号）
+ * @param {Object} sentiment 情绪趋势结果
+ * @param {Object} temporal 时间习惯结果
+ */
+function analyzeDeepDive(messages, interaction, sentiment, temporal) {
+  const senders = [...new Set(messages.map((m) => m.sender))];
+  const dated = messages
+    .filter((m) => m.time && typeof m.time.getTime === 'function')
+    .sort((a, b) => a.time.getTime() - b.time.getTime());
+
+  // ---------- ① 对话动力学：谁开启、谁收尾、平均轮长、最长冷场 ----------
+  const opens = {};
+  const closes = {};
+  senders.forEach((s) => { opens[s] = 0; closes[s] = 0; });
+  const sessionStats = [];
+
+  /** 把累积的一轮对话写入统计 */
+  const flushSession = () => {
+    if (!session.length) return;
+    opens[session[0].sender]++;
+    closes[session[session.length - 1].sender]++;
+    let maxGap = 0;
+    for (let i = 1; i < session.length; i++) {
+      const gap = (session[i].time.getTime() - session[i - 1].time.getTime()) / 60000;
+      if (gap > maxGap) maxGap = gap;
+    }
+    sessionStats.push({
+      initiator: session[0].sender,
+      terminator: session[session.length - 1].sender,
+      count: session.length,
+      maxGapMin: round(maxGap, 1),
+      start: dateKey(session[0].time)
+    });
+    session = [];
+  };
+
+  let session = [];
+  let prev = null;
+  for (const m of dated) {
+    if (prev && m.time.getTime() - prev.time.getTime() > SESSION_GAP_MS) flushSession();
+    session.push(m);
+    prev = m;
+  }
+  flushSession();
+
+  // 每个「开启者」名下的平均对话长度：开启话题后能否聊得起来
+  const lenByInitiator = {};
+  for (const s of sessionStats) {
+    (lenByInitiator[s.initiator] = lenByInitiator[s.initiator] || []).push(s.count);
+  }
+  const avgLenByInitiator = senders.map((name) => ({
+    name,
+    avgLen: round(average(lenByInitiator[name] || []), 1)
+  }));
+
+  // 最长冷场：所有轮内最大沉默间隔
+  const maxSilenceMin = sessionStats.length
+    ? round(Math.max(...sessionStats.map((s) => s.maxGapMin)), 1) : 0;
+
+  // ---------- ② 连发消息（消息轰炸）：同一人连续多条不等回复 ----------
+  const bursts = {};
+  senders.forEach((s) => bursts[s] = { count: 0, maxLen: 0, msgs: 0 });
+  const flushRun = () => {
+    if (run.length >= 2) {
+      const s = run[0].sender;
+      bursts[s].count++;
+      bursts[s].maxLen = Math.max(bursts[s].maxLen, run.length);
+      bursts[s].msgs += run.length;
+    }
+    run = [];
+  };
+  let run = [];
+  let prevMsg = null;
+  for (const m of dated) {
+    // 换了发送者、或与上一条间隔超过 3 分钟，视为一轮连发结束
+    if (prevMsg && (prevMsg.sender !== m.sender ||
+      m.time.getTime() - prevMsg.time.getTime() > 3 * 60 * 1000)) flushRun();
+    run.push(m);
+    prevMsg = m;
+  }
+  flushRun();
+
+  // ---------- ③ 称呼爱称 + 早晚安（按发送者统计） ----------
+  const petCounts = {};
+  const greetingCounts = {};
+  senders.forEach((s) => {
+    petCounts[s] = {};
+    greetingCounts[s] = { morning: 0, night: 0 };
+  });
+
+  for (const m of messages) {
+    if (m.type !== 'text') continue;
+    const text = String(m.content || '');
+    const lower = text.toLowerCase();
+    for (const name of PET_NAMES) {
+      const hits = (lower.match(new RegExp(escapeRegExp(name), 'g')) || []).length;
+      if (hits) petCounts[m.sender][name] = (petCounts[m.sender][name] || 0) + hits;
+    }
+    for (const [key, words] of Object.entries(GREETINGS)) {
+      if (words.some((w) => lower.includes(w.toLowerCase()))) greetingCounts[m.sender][key]++;
+    }
+  }
+
+  // 合并双方的爱称 → [{name, count, bySender:{A:5,B:2}}]，按总次数排序
+  const petMap = new Map();
+  for (const name of PET_NAMES) {
+    const bySender = {};
+    let total = 0;
+    for (const s of senders) {
+      const c = petCounts[s][name] || 0;
+      if (c) { bySender[s] = c; total += c; }
+    }
+    if (total) petMap.set(name, { name, count: total, bySender });
+  }
+  const petNames = [...petMap.values()].sort((a, b) => b.count - a.count);
+
+  const greetings = senders.map((s) => ({
+    name: s,
+    morning: greetingCounts[s].morning,
+    night: greetingCounts[s].night
+  }));
+
+  // ---------- ④ 情绪事件：吵架日 / 甜蜜日检测 ----------
+  const dayMap = new Map();
+  for (const m of messages) {
+    if (m.type !== 'text') continue;
+    const dk = dateKey(m.time);
+    if (!dk) continue;
+    if (!dayMap.has(dk)) dayMap.set(dk, { date: dk, total: 0, neg: 0, pos: 0 });
+    const d = dayMap.get(dk);
+    d.total++;
+    const label = (m.sentiment || {}).label;
+    if (label === 'negative') d.neg++;
+    if (label === 'positive') d.pos++;
+  }
+  // 只统计消息量足够的日期（>=4 条），避免单条负面消息误判为「吵架日」
+  const eventDays = [...dayMap.values()].filter((d) => d.total >= 4);
+  const quarrelDays = eventDays
+    .filter((d) => d.neg >= 3 && d.neg / d.total >= 0.3)
+    .sort((a, b) => b.neg - a.neg).slice(0, 5);
+  const sweetDays = eventDays
+    .filter((d) => d.pos / d.total >= 0.6)
+    .sort((a, b) => b.pos - a.pos).slice(0, 5);
+
+  // ---------- ⑤ 话题对比：双方各自「独有」的高频词 ----------
+  const perSenderWords = {};
+  senders.forEach((s) => perSenderWords[s] = new Map());
+  for (const m of messages) {
+    if (m.type !== 'text') continue;
+    for (const w of extractNgrams(m.content)) {
+      const map = perSenderWords[m.sender];
+      map.set(w, (map.get(w) || 0) + 1);
+    }
+  }
+  const [senderA, senderB] = senders;
+  const topics = [];
+  if (senderB) {
+    const pick = (owner, other) => {
+      const result = [];
+      for (const [word, count] of perSenderWords[owner]) {
+        const otherCount = perSenderWords[other].get(word) || 0;
+        const total = count + otherCount;
+        // 总次数足够、且几乎只由一方使用（占比 >= 3/4）才视为该方的专属话题词
+        if (total >= 3 && count / total >= 0.75) result.push({ word, count });
+      }
+      return result.sort((a, b) => b.count - a.count).slice(0, 8);
+    };
+    topics.push({ name: senderA, words: pick(senderA, senderB) });
+    topics.push({ name: senderB, words: pick(senderB, senderA) });
+  }
+
+  // ---------- ⑥ 消息类型分布 ----------
+  const typeCounter = {};
+  for (const m of messages) {
+    const t = TYPE_LABELS[m.type] ? m.type : 'other';
+    typeCounter[t] = (typeCounter[t] || 0) + 1;
+  }
+  const totalCount = messages.length || 1;
+  const typeDistribution = Object.entries(typeCounter)
+    .map(([type, value]) => ({
+      label: TYPE_LABELS[type],
+      value,
+      ratio: percent(value, totalCount)
+    }))
+    .sort((a, b) => b.value - a.value);
+
+  // ---------- ⑦ 关系健康信号（绿灯 / 红灯） ----------
+  const greenFlags = [];
+  const redFlags = [];
+  const [first, second] = interaction.participants;
+
+  // 绿灯：值得珍惜的积极信号
+  if (interaction.balanceScore >= 75) {
+    greenFlags.push(`消息量高度均衡（平衡度 ${interaction.balanceScore}/100），双方投入对等。`);
+  }
+  if (first && second && first.medianReplySeconds > 0 && second.medianReplySeconds > 0 &&
+    first.medianReplySeconds < 300 && second.medianReplySeconds < 300) {
+    greenFlags.push(`双方中位回复都在 5 分钟内（${Math.round(first.medianReplySeconds)}s / ${Math.round(second.medianReplySeconds)}s），彼此都很重视即时回应。`);
+  }
+  if (sentiment.distribution.positiveRatio >= 35 && sentiment.distribution.negativeRatio <= 10) {
+    greenFlags.push(`正面情绪占比 ${sentiment.distribution.positiveRatio}%、负面仅 ${sentiment.distribution.negativeRatio}%，整体氛围健康。`);
+  }
+  if (petNames.length && petNames[0].count >= 10) {
+    greenFlags.push(`爱称使用频繁（「${petNames[0].name}」出现 ${petNames[0].count} 次），亲昵感强。`);
+  }
+  if (temporal.lateNightRatio >= 8) {
+    greenFlags.push(`深夜聊天占比 ${temporal.lateNightRatio}%，有不少愿意花时间的夜间长谈。`);
+  }
+  if (first && second && first.initiationRatio >= 35 && second.initiationRatio >= 35) {
+    greenFlags.push(`对话发起基本对等（${first.initiationRatio}% / ${second.initiationRatio}%），不存在明显的单方面主动。`);
+  }
+
+  // 红灯：值得留意的关系压力信号
+  if (interaction.unansweredRate >= 30) {
+    redFlags.push(`${interaction.unansweredRate}% 的消息未获直接回应，部分话题可能被忽略。`);
+  }
+  if (sentiment.distribution.negativeRatio >= 15) {
+    redFlags.push(`负面情绪占比 ${sentiment.distribution.negativeRatio}%，情绪压力偏高。`);
+  }
+  if (first && second && first.medianReplySeconds > 0 && second.medianReplySeconds > 0) {
+    const fast = Math.min(first.medianReplySeconds, second.medianReplySeconds);
+    const slow = Math.max(first.medianReplySeconds, second.medianReplySeconds);
+    if (fast < 300 && slow > 3600) {
+      redFlags.push(`回复速度落差明显：一方中位 ${Math.round(fast)} 秒，另一方中位 ${formatDuration(slow)}，投入度不对等。`);
+    }
+  }
+  if (first && second && Math.abs(first.initiationRatio - second.initiationRatio) >= 30) {
+    const more = first.initiationRatio > second.initiationRatio ? first.name : second.name;
+    redFlags.push(`${more} 发起了绝大多数对话（${Math.max(first.initiationRatio, second.initiationRatio)}%），主动性严重倾斜。`);
+  }
+  if (quarrelDays.length >= 4) {
+    redFlags.push(`检测到 ${quarrelDays.length} 个明显冲突日，沟通摩擦较频繁。`);
+  }
+
+  // ---------- ⑧ 深度洞察总结 ----------
+  const insights = [];
+  if (first && second) {
+    const opener = opens[first.name] >= opens[second.name] ? first : second;
+    const closer = closes[first.name] >= closes[second.name] ? first : second;
+    insights.push(`共识别 ${sessionStats.length} 轮对话，${opener.name} 更常开启话题（${opens[opener.name]} 次），${closer.name} 更常为对话收尾（${closes[closer.name]} 次）。`);
+  }
+  const burstLeader = senders.reduce((best, s) =>
+    (!best || bursts[s].count > bursts[best].count ? s : best), null);
+  if (burstLeader && bursts[burstLeader].count > 0) {
+    insights.push(`${burstLeader} 有 ${bursts[burstLeader].count} 次连发消息（单次最多 ${bursts[burstLeader].maxLen} 条），表达欲更强或更着急。`);
+  }
+  if (petNames.length) {
+    const top = petNames.slice(0, 3).map((p) => `「${p.name}」×${p.count}`).join('、');
+    insights.push(`双方爱称统计：${top}。`);
+  }
+  const nightFirst = greetings.reduce((best, g) => (!best || g.night > best.night ? g : best), null);
+  if (nightFirst && nightFirst.night > 0) {
+    insights.push(`${nightFirst.name} 是更常道晚安的一方（${nightFirst.night} 次），睡前仪式感主要由 TA 维系。`);
+  }
+  if (quarrelDays.length) {
+    insights.push(`冲突最集中的一天是 ${quarrelDays[0].date}（${quarrelDays[0].neg} 条负面消息），可回顾当天是否出现了未化解的分歧。`);
+  }
+  if (topics.length && topics[0].words.length && topics[1].words.length) {
+    insights.push(`话题偏好存在差异：${topics[0].name} 常聊「${topics[0].words.slice(0, 3).map((w) => w.word).join('、')}」，${topics[1].name} 常聊「${topics[1].words.slice(0, 3).map((w) => w.word).join('、')}」。`);
+  }
+
+  return {
+    dynamics: {
+      sessions: sessionStats.length,
+      opens: senders.map((name) => ({ name, count: opens[name], ratio: percent(opens[name], sessionStats.length) })),
+      closes: senders.map((name) => ({ name, count: closes[name], ratio: percent(closes[name], sessionStats.length) })),
+      avgLenByInitiator,
+      maxSilenceMin
+    },
+    bursts: senders.map((name) => Object.assign({ name }, bursts[name])),
+    petNames,
+    greetings,
+    quarrelDays,
+    sweetDays,
+    topics,
+    typeDistribution,
+    greenFlags,
+    redFlags,
+    insights
+  };
+}
+
+// ============================================================================
 // 主入口
 // ============================================================================
 
@@ -587,7 +903,10 @@ function analyze(messages) {
   const keywords = analyzeKeywords(annotated);
   const stages = analyzeStages(dated, sentiment.daily);
   const intimacy = calculateIntimacy(interaction, sentiment, temporal, keywords);
-  const insights = generateInsights(interaction, sentiment, temporal, intimacy, keywords);
+  const deepDive = analyzeDeepDive(annotated, interaction, sentiment, temporal);
+  // 核心洞察 = 基础洞察 + 深度洞察中最有代表性的 2 条
+  const insights = generateInsights(interaction, sentiment, temporal, intimacy, keywords)
+    .concat(deepDive.insights.slice(0, 2));
 
   const timeRange = dated.length
     ? {
@@ -611,6 +930,7 @@ function analyze(messages) {
     temporal,
     keywords,
     stages,
+    deepDive,
     intimacy,
     insights
   };
@@ -623,6 +943,7 @@ module.exports = {
   analyzeTemporal,
   analyzeKeywords,
   analyzeStages,
+  analyzeDeepDive,
   calculateIntimacy,
   generateInsights,
   dateKey,

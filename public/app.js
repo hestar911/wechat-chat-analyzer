@@ -4,7 +4,7 @@
  * 职责：
  *   1. 文件拖拽 / 选择 / 粘贴导入，自动识别文本编码（UTF-8 / GBK）
  *   2. 调用本地解析与分析接口，管理应用状态
- *   3. 渲染五个分析视图（总览 / 互动模式 / 情绪趋势 / 时间习惯 / 综合报告）
+ *   3. 渲染六个分析视图（总览 / 互动模式 / 情绪趋势 / 时间习惯 / 深度洞察 / 综合报告）
  *   4. 生成并导出独立的 HTML 分析报告
  *
  * 隐私：所有文件读取均在浏览器内完成，仅发送给 127.0.0.1 的本地服务。
@@ -246,6 +246,7 @@
       interaction: renderInteraction,
       sentiment: renderSentiment,
       temporal: renderTemporal,
+      deep: renderDeepDive,
       report: renderReport
     };
     $('#tab-content').innerHTML = (renderers[state.activeTab] || renderOverview)(a);
@@ -528,7 +529,153 @@
   }
 
   // --------------------------------------------------------------------------
-  // 5. 综合报告
+  // 5. 深度洞察：对话动力学 / 称呼 / 问候 / 情绪事件 / 话题对比 / 健康信号
+  // --------------------------------------------------------------------------
+
+  function renderDeepDive(a) {
+    const d = a.deepDive;
+    if (!d) return '<div class="empty">当前数据不支持深度洞察</div>';
+
+    const personColor = (name) => {
+      const idx = a.interaction.participants.findIndex((p) => p.name === name);
+      return PERSON_COLORS[idx >= 0 ? idx : 0];
+    };
+
+    // ---- 顶部指标条 ----
+    const burstLeader = d.bursts.reduce((best, b) => (!best || b.count > best.count ? b : best), null);
+    const metrics = `
+      <div class="card-grid grid-3" style="margin-bottom:16px">
+        <div class="metric accent"><div class="label">对话轮数</div><div class="value">${fmtNumber(d.dynamics.sessions)}</div><div class="hint">间隔超 30 分钟算新一轮</div></div>
+        <div class="metric blue"><div class="label">单轮最长冷场</div><div class="value">${d.dynamics.maxSilenceMin >= 60 ? (d.dynamics.maxSilenceMin / 60).toFixed(1) + ' 小时' : d.dynamics.maxSilenceMin + ' 分钟'}</div><div class="hint">一轮对话中的最大沉默</div></div>
+        <div class="metric"><div class="label">连发最多</div><div class="value" style="font-size:15px;padding-top:8px">${burstLeader && burstLeader.count ? esc(burstLeader.name) : '—'}</div><div class="hint">${burstLeader && burstLeader.count ? burstLeader.count + ' 次连发 · 单次最多 ' + burstLeader.maxLen + ' 条' : '无连发行为'}</div></div>
+      </div>`;
+
+    // ---- 对话开启 / 收尾对比 ----
+    const openItems = d.dynamics.opens.map((o) => ({ label: o.name, value: o.count, color: personColor(o.name), display: o.ratio + '%' }));
+    const closeItems = d.dynamics.closes.map((o) => ({ label: o.name, value: o.count, color: personColor(o.name), display: o.ratio + '%' }));
+    const avgLenItems = d.dynamics.avgLenByInitiator.map((o) => ({ label: o.name, value: o.avgLen, color: personColor(o.name), display: o.avgLen + ' 条/轮' }));
+
+    // ---- 称呼与问候 ----
+    const petTags = d.petNames.slice(0, 18).map((p) => {
+      const by = Object.entries(p.bySender).map(([n, c]) => `${esc(n)} ${c}`).join(' · ');
+      return `<span class="tag key" title="${by}">${esc(p.name)}<b>${p.count}</b></span>`;
+    }).join('');
+    const greetRows = d.greetings.map((g) => `
+      <div class="extreme-item"><div style="font-weight:650">${esc(g.name)}</div>
+        <div class="meta">早安 ${g.morning} 次 · 晚安 ${g.night} 次</div>
+      </div>`).join('');
+
+    // ---- 吵架日 / 甜蜜日 ----
+    const quarrelList = d.quarrelDays.map((day) => `
+      <div class="extreme-item negative"><div>${esc(day.date)}</div>
+        <div class="meta">${day.total} 条消息 · ${day.neg} 条负面（${Math.round(day.neg / day.total * 100)}%）</div>
+      </div>`).join('');
+    const sweetList = d.sweetDays.map((day) => `
+      <div class="extreme-item"><div>${esc(day.date)}</div>
+        <div class="meta">${day.total} 条消息 · ${day.pos} 条正面（${Math.round(day.pos / day.total * 100)}%）</div>
+      </div>`).join('');
+
+    // ---- 话题对比 ----
+    const topicCols = d.topics.map((t) => `
+      <div>
+        <div style="font-size:12px;font-weight:650;margin-bottom:6px;color:${personColor(t.name)}">${esc(t.name)} 常聊的话题</div>
+        ${t.words.length ? C.hbar(t.words.map((w) => ({ label: w.word, value: w.count, color: personColor(t.name) })), { labelWidth: 76 }) : '<div class="empty">未发现明显专属话题</div>'}
+      </div>`).join('');
+
+    // ---- 消息类型分布 ----
+    const typeItems = d.typeDistribution.map((t, i) => ({
+      label: t.label, value: t.value, display: t.ratio + '%',
+      color: ['#d9558a', '#5a9bd4', '#e08a5b', '#38a169', '#9fb8d0', '#c9a45c', '#8c9bad'][i % 7]
+    }));
+    const hasMedia = d.typeDistribution.some((t) => t.label !== '文字' && t.value > 0);
+
+    // ---- 关系健康信号 ----
+    const flagList = (items, icon, cls) => items.length
+      ? `<ul class="insight-list">${items.map((f) => `<li class="${cls || ''}">${icon} ${esc(f)}</li>`).join('')}</ul>`
+      : '<div class="empty">暂无</div>';
+
+    return `
+      ${metrics}
+
+      <div class="card-grid grid-3">
+        <section class="card">
+          <h3 class="card-title">谁开启对话</h3>
+          <p class="card-sub">每轮对话由谁先发出第一条消息</p>
+          ${C.hbar(openItems, { labelWidth: 76 })}
+        </section>
+        <section class="card">
+          <h3 class="card-title">谁收尾对话</h3>
+          <p class="card-sub">每轮对话的最后一条由谁发出（常收尾的一方更在意「聊完」）</p>
+          ${C.hbar(closeItems, { labelWidth: 76 })}
+        </section>
+        <section class="card">
+          <h3 class="card-title">开启后的热度</h3>
+          <p class="card-sub">各自开启的话题平均能聊多少条</p>
+          ${C.hbar(avgLenItems, { labelWidth: 76 })}
+        </section>
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">称呼与爱称</h3>
+          <p class="card-sub">悬停可查看双方各自的使用次数</p>
+          <div class="tag-cloud">${petTags || '<div class="empty">未发现明显的爱称使用</div>'}</div>
+        </section>
+        <section class="card">
+          <h3 class="card-title">早晚安仪式感</h3>
+          <p class="card-sub">谁在维系「早安 / 晚安」的日常问候</p>
+          <div class="extreme-list">${greetRows || '<div class="empty">未识别到早晚安问候</div>'}</div>
+        </section>
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">冲突最集中的日子</h3>
+          <p class="card-sub">负面消息占比超过 30% 的日期</p>
+          <div class="extreme-list">${quarrelList || '<div class="empty">没有检测到明显冲突日 👍</div>'}</div>
+        </section>
+        <section class="card">
+          <h3 class="card-title">最甜蜜的日子</h3>
+          <p class="card-sub">正面消息占比超过 60% 的日期</p>
+          <div class="extreme-list">${sweetList || '<div class="empty">暂无符合条件的日期</div>'}</div>
+        </section>
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">话题偏好对比</h3>
+          <p class="card-sub">双方各自独有的高频词（几乎只由一方使用）</p>
+          <div class="card-grid grid-2" style="gap:14px">${topicCols}</div>
+        </section>
+        <section class="card">
+          <h3 class="card-title">消息类型构成</h3>
+          <p class="card-sub">${hasMedia ? '文字之外的图片、语音、表情包等也是关系的重要载体' : '当前数据以文字消息为主，建议用「微信一键提取」获得完整类型'}</p>
+          ${C.donut(typeItems, { center: fmtNumber(d.typeDistribution[0] ? d.typeDistribution[0].value : 0), sub: d.typeDistribution[0] ? d.typeDistribution[0].label : '' })}
+        </section>
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">💚 健康信号</h3>
+          <p class="card-sub">这段关系里值得珍惜的积极表现</p>
+          ${flagList(d.greenFlags, '✅', 'flag-green')}
+        </section>
+        <section class="card">
+          <h3 class="card-title">⚠️ 需要留意</h3>
+          <p class="card-sub">可能存在的压力点，供沟通参考</p>
+          ${flagList(d.redFlags, '⚠️', 'flag-red')}
+        </section>
+      </div>
+
+      <section class="card" style="margin-top:16px">
+        <h3 class="card-title">深度洞察结论</h3>
+        <p class="card-sub">从对话动力学、称呼与话题中提炼的发现</p>
+        <ul class="insight-list">${d.insights.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>
+      </section>`;
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. 综合报告
   // --------------------------------------------------------------------------
 
   function renderReport(a) {
@@ -668,7 +815,7 @@
 
       const content = [
         renderOverview(a), renderInteraction(a), renderSentiment(a),
-        renderTemporal(a), renderReport(a)
+        renderTemporal(a), renderDeepDive(a), renderReport(a)
       ].join('<div style="height:12px"></div>');
 
       const now = new Date().toLocaleString('zh-CN');

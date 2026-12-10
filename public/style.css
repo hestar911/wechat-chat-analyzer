@@ -325,6 +325,11 @@ button { cursor: pointer; }
 .insight-list li::before {
   content: '✦'; position: absolute; left: 2px; top: 9px; color: var(--accent); font-size: 12px;
 }
+/* 深度洞察：健康信号（绿灯 / 红灯） */
+.insight-list li.flag-green { color: var(--green, #38a169); }
+.insight-list li.flag-green::before { content: '●'; color: #38a169; }
+.insight-list li.flag-red { color: #c0564f; }
+.insight-list li.flag-red::before { content: '●'; color: #e05353; }
 
 /* 对话双方对比 */
 .person-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
