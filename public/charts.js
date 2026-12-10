@@ -201,7 +201,8 @@
   function hbar(items, opts) {
     opts = opts || {};
     if (!items || !items.length) return '<div class="empty">暂无数据</div>';
-    const max = Math.max(...items.map((d) => d.value), 1);
+    // 支持指定满刻度（如百分比图固定 0-100），否则取数据最大值
+    const max = opts.max || Math.max(...items.map((d) => d.value), 1);
     const rowH = 28;
     const W = 320, H = items.length * rowH + 8;
     const labelW = opts.labelWidth || 92;

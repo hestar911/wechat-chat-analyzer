@@ -14,7 +14,7 @@
 
 'use strict';
 
-const { annotateMessages } = require('./sentiment');
+const { annotateMessages, EMOJI_SCORES } = require('./sentiment');
 
 // ============================================================================
 // 常量与通用工具
@@ -586,6 +586,38 @@ const TYPE_LABELS = {
   redpacket: '红包', transfer: '转账', system: '系统消息', other: '其他'
 };
 
+/** 敷衍回复词表：仅由语气应答组成的短消息（「好」「行」等正常确认不计入） */
+const PERFUNCTORY_SET = new Set([
+  '嗯', '哦', '噢', '喔', '呃', '额', '嗯嗯', '哦哦', '噢噢', '喔喔',
+  '嗯呐', '嗯哼', '哦豁', '呵', '呵呵', '嘻嘻', '嘿嘿', '哦嗯', '嗯哦',
+  '啊这', '哦了', '哦好', '噢好', '嗯呢', '哦哦哦', '嗯嗯嗯', '哦噢'
+]);
+
+/** 判断一条回复是否属于敷衍式应答 */
+function isPerfunctory(text) {
+  const s = String(text || '').trim().toLowerCase();
+  if (!s) return false;
+  if (PERFUNCTORY_SET.has(s)) return true;
+  // 纯重复单字（如「嗯嗯嗯嗯」「哦哦哦」）：去重后仍属于敷衍词表即视为敷衍
+  const uniq = [...new Set(s.split(''))].join('');
+  return PERFUNCTORY_SET.has(uniq) && uniq.length <= 2;
+}
+
+/** 从文本中提取 emoji（复用情感词典键集，按长度降序匹配避免 ❤ 与 ❤️ 重复计数） */
+function extractEmojis(text) {
+  const result = [];
+  const entries = Object.keys(EMOJI_SCORES).sort((a, b) => b.length - a.length);
+  let i = 0;
+  while (i < text.length) {
+    let consumed = 0;
+    for (const emoji of entries) {
+      if (text.startsWith(emoji, i)) { result.push(emoji); consumed = emoji.length; break; }
+    }
+    i += consumed || 1;
+  }
+  return result;
+}
+
 /** 转义正则特殊字符（爱称里可能含英文字符，避免误伤） */
 function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -877,6 +909,249 @@ function analyzeDeepDive(messages, interaction, sentiment, temporal) {
 }
 
 // ============================================================================
+// F. 关系趋势：活跃度演变 / 长度演变 / emoji 画像 / 敷衍回复 / 冷战破冰 / 情绪同步
+// ============================================================================
+
+/**
+ * 关系趋势主函数：从时间演化与回应质量的角度看关系走向。
+ * @param {Array} messages 已做情感标注的消息数组
+ */
+function analyzeTrends(messages) {
+  const senders = [...new Set(messages.map((m) => m.sender))];
+  const dated = messages
+    .filter((m) => m.time && typeof m.time.getTime === 'function')
+    .sort((a, b) => a.time.getTime() - b.time.getTime());
+
+  // ---------- ① 活跃度趋势：按 7 天滚动桶（跨度长时按月） ----------
+  let trend = null;
+  if (dated.length >= 10) {
+    const startMs = dated[0].time.getTime();
+    const spanDays = (dated[dated.length - 1].time.getTime() - startMs) / 86400000;
+    const useMonthly = spanDays > 168;
+    const buckets = new Map();
+
+    for (const m of dated) {
+      if (!useMonthly) break;   // 周桶在下方单独按 idx 统计
+      const label = dateKey(m.time).slice(0, 7);   // 月桶：YYYY-MM
+      buckets.set(label, (buckets.get(label) || 0) + 1);
+    }
+
+    let series;
+    if (useMonthly) {
+      series = [...buckets.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([k, count]) => ({ label: Number(k.slice(5, 7)) + '月', value: count }));
+    } else {
+      // 周桶：idx = 距第一条消息的整周数，label 取桶内第一天的 MM-DD
+      const weeklyCount = new Map();
+      for (const m of dated) {
+        const idx = Math.floor((m.time.getTime() - startMs) / (7 * 86400000));
+        weeklyCount.set(idx, (weeklyCount.get(idx) || 0) + 1);
+      }
+      series = [...weeklyCount.entries()].sort((a, b) => a[0] - b[0]).map(([idx, count]) => {
+        const firstMsg = dated.find((m) =>
+          Math.floor((m.time.getTime() - startMs) / (7 * 86400000)) === idx);
+        return { label: dateKey(firstMsg.time).slice(5), value: count };
+      });
+    }
+
+    // 趋势判定：前 1/3 均值 vs 后 1/3 均值
+    const third = Math.max(1, Math.floor(series.length / 3));
+    const earlyAvg = average(series.slice(0, third).map((s) => s.value));
+    const lateAvg = average(series.slice(-third).map((s) => s.value));
+    const changePct = earlyAvg > 0 ? round(((lateAvg - earlyAvg) / earlyAvg) * 100, 1) : 0;
+    trend = {
+      unit: useMonthly ? '月' : '周',
+      buckets: series,
+      earlyAvg: round(earlyAvg, 1),
+      lateAvg: round(lateAvg, 1),
+      changePct,
+      direction: changePct > 15 ? 'rising' : changePct < -15 ? 'cooling' : 'stable'
+    };
+  }
+
+  // ---------- ② 消息长度演变：按月统计每个人的平均字数 ----------
+  const monthLen = new Map();   // month -> sender -> {sum, count}
+  for (const m of messages) {
+    if (m.type !== 'text') continue;
+    const dk = dateKey(m.time);
+    if (!dk) continue;
+    const month = dk.slice(0, 7);
+    if (!monthLen.has(month)) monthLen.set(month, {});
+    const rec = monthLen.get(month);
+    if (!rec[m.sender]) rec[m.sender] = { sum: 0, count: 0 };
+    rec[m.sender].sum += String(m.content || '').length;
+    rec[m.sender].count++;
+  }
+  const lengthMonths = [...monthLen.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([month, rec]) => {
+      const values = {};
+      for (const s of senders) {
+        values[s] = rec[s] ? round(rec[s].sum / rec[s].count, 1) : null;
+      }
+      return { month: Number(month.slice(5, 7)) + '月', monthKey: month, values };
+    });
+
+  // ---------- ③ emoji 使用画像：每人高频 emoji ----------
+  const emojiCounter = {};
+  senders.forEach((s) => emojiCounter[s] = new Map());
+  let emojiTotal = 0;
+  for (const m of messages) {
+    if (m.type !== 'text') continue;
+    for (const emoji of extractEmojis(String(m.content || ''))) {
+      emojiCounter[m.sender].set(emoji, (emojiCounter[m.sender].get(emoji) || 0) + 1);
+      emojiTotal++;
+    }
+  }
+  const emojiProfiles = senders.map((s) => {
+    const top = [...emojiCounter[s].entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)
+      .map(([emoji, count]) => ({
+        emoji, count,
+        tone: EMOJI_SCORES[emoji] > 0 ? 'positive' : EMOJI_SCORES[emoji] < 0 ? 'negative' : 'neutral'
+      }));
+    const total = [...emojiCounter[s].values()].reduce((a, b) => a + b, 0);
+    return { name: s, total, top };
+  });
+
+  // ---------- ④ 敷衍回复率：相邻对话中用语气词应答的比例 ----------
+  const perfunctory = {};
+  const replyTotal = {};
+  senders.forEach((s) => { perfunctory[s] = 0; replyTotal[s] = 0; });
+  for (let i = 0; i < dated.length - 1; i++) {
+    const cur = dated[i], next = dated[i + 1];
+    if (cur.sender === next.sender) continue;
+    if (!cur.time || !next.time) continue;
+    const delta = (next.time.getTime() - cur.time.getTime()) / 1000;
+    if (delta < 0 || delta > REPLY_WINDOW_MS / 1000) continue;
+    replyTotal[next.sender]++;
+    if (next.type === 'text' && isPerfunctory(next.content)) perfunctory[next.sender]++;
+  }
+  const perfunctoryStats = senders.map((s) => ({
+    name: s,
+    replies: replyTotal[s],
+    count: perfunctory[s],
+    rate: percent(perfunctory[s], replyTotal[s])
+  }));
+
+  // ---------- ⑤ 冷战破冰：超过 24 小时沉默后谁先开口 ----------
+  const ICE_GAP_MS = 24 * 3600 * 1000;
+  const iceBreakers = {};
+  senders.forEach((s) => iceBreakers[s] = 0);
+  const silences = [];
+  for (let i = 1; i < dated.length; i++) {
+    const gap = dated[i].time.getTime() - dated[i - 1].time.getTime();
+    if (gap > ICE_GAP_MS) {
+      iceBreakers[dated[i].sender]++;
+      silences.push({
+        days: round(gap / 86400000, 1),
+        date: dateKey(dated[i].time),
+        breaker: dated[i].sender
+      });
+    }
+  }
+  silences.sort((a, b) => b.days - a.days);
+  const iceBreakerStats = senders.map((s) => ({ name: s, count: iceBreakers[s] }))
+    .sort((a, b) => b.count - a.count);
+
+  // ---------- ⑥ 情绪同步性：一方负面后，另一方 30 分钟内的反应 ----------
+  const SYNC_WINDOW_MS = 30 * 60 * 1000;
+  const syncByResponder = {};
+  senders.forEach((s) => syncByResponder[s] = { comfort: 0, escalate: 0, neutral: 0 });
+  let syncTotal = 0;
+  for (let i = 0; i < dated.length - 1; i++) {
+    const cur = dated[i], next = dated[i + 1];
+    if (cur.sender === next.sender) continue;
+    if (!cur.time || !next.time) continue;
+    const label = (cur.sentiment || {}).label;
+    if (label !== 'negative') continue;
+    const delta = next.time.getTime() - cur.time.getTime();
+    if (delta < 0 || delta > SYNC_WINDOW_MS) continue;
+    const respLabel = (next.sentiment || {}).label;
+    const rec = syncByResponder[next.sender];
+    syncTotal++;
+    if (respLabel === 'positive') rec.comfort++;
+    else if (respLabel === 'negative') rec.escalate++;
+    else rec.neutral++;
+  }
+  const moodSync = {
+    total: syncTotal,
+    byResponder: senders.map((s) => {
+      const rec = syncByResponder[s];
+      const responded = rec.comfort + rec.escalate + rec.neutral;
+      return {
+        name: s,
+        comfort: rec.comfort,
+        escalate: rec.escalate,
+        neutral: rec.neutral,
+        comfortRate: percent(rec.comfort, responded)
+      };
+    })
+  };
+
+  // ---------- ⑦ 红包 / 转账往来（类型数据存在时） ----------
+  const money = senders.map((s) => {
+    let redpacket = 0, transfer = 0;
+    for (const m of messages) {
+      if (m.sender !== s) continue;
+      if (m.type === 'redpacket') redpacket++;
+      else if (m.type === 'transfer') transfer++;
+    }
+    return { name: s, redpacket, transfer };
+  }).filter((x) => x.redpacket + x.transfer > 0);
+
+  // ---------- ⑧ 趋势洞察结论 ----------
+  const insights = [];
+  if (trend) {
+    const dirText = trend.direction === 'rising' ? '聊天频率在上升'
+      : trend.direction === 'cooling' ? '聊天频率明显回落'
+      : '聊天频率保持稳定';
+    insights.push(`按${trend.unit}统计：${dirText}（前段均值 ${trend.earlyAvg} 条/${trend.unit}，后段 ${trend.lateAvg} 条/${trend.unit}，变化 ${trend.changePct > 0 ? '+' : ''}${trend.changePct}%）。`);
+  }
+  if (lengthMonths.length >= 3) {
+    const firstM = lengthMonths[0], lastM = lengthMonths[lengthMonths.length - 1];
+    const diffs = senders.map((s) => ({
+      name: s,
+      delta: (lastM.values[s] || 0) - (firstM.values[s] || 0)
+    }));
+    const shrink = diffs.filter((d) => d.delta < -3);
+    if (shrink.length) {
+      insights.push(`消息长度变化：${shrink.map((d) => d.name).join('、')} 近期平均字数比早期短了 ${Math.abs(Math.min(...shrink.map((d) => d.delta)))} 字以上，表达欲可能有所下降。`);
+    }
+  }
+  const mostPerfunctory = perfunctoryStats.slice().sort((a, b) => b.rate - a.rate)[0];
+  if (mostPerfunctory && mostPerfunctory.rate > 0 && mostPerfunctory.replies >= 10) {
+    insights.push(`${mostPerfunctory.name} 的回复中有 ${mostPerfunctory.rate}% 属于「嗯哦哈哈」式短应答，偶尔可能只是忙，比例过高则值得聊聊。`);
+  }
+  const topBreaker = iceBreakerStats[0];
+  if (silences.length && topBreaker && topBreaker.count > 0) {
+    insights.push(`共有 ${silences.length} 次超过一天的沉默，其中 ${topBreaker.name} ${topBreaker.count} 次主动破冰；最长一次沉默 ${silences[0].days} 天（${silences[0].date} 起，由 ${silences[0].breaker} 开口）。`);
+  }
+  if (syncTotal >= 5) {
+    const comfortAll = moodSync.byResponder.reduce((a, r) => a + r.comfort, 0);
+    const escalateAll = moodSync.byResponder.reduce((a, r) => a + r.escalate, 0);
+    insights.push(`一方出现负面情绪后，另一方安抚 ${comfortAll} 次、跟着激动 ${escalateAll} 次，整体安抚率 ${percent(comfortAll, syncTotal)}%。`);
+  }
+  if (emojiProfiles.length === 2 && emojiProfiles[0].total > 0 && emojiProfiles[1].total > 0) {
+    const [a, b] = emojiProfiles;
+    if (a.top[0] && b.top[0]) {
+      insights.push(`emoji 口头禅：${a.name} 最爱 ${a.top[0].emoji}（${a.top[0].count} 次），${b.name} 最爱 ${b.top[0].emoji}（${b.top[0].count} 次）。`);
+    }
+  }
+
+  return {
+    trend,
+    lengthMonths,
+    emojiProfiles,
+    emojiTotal,
+    perfunctory: perfunctoryStats,
+    iceBreakers: iceBreakerStats,
+    topSilences: silences.slice(0, 5),
+    moodSync,
+    money,
+    insights
+  };
+}
+
+// ============================================================================
 // 主入口
 // ============================================================================
 
@@ -904,9 +1179,10 @@ function analyze(messages) {
   const stages = analyzeStages(dated, sentiment.daily);
   const intimacy = calculateIntimacy(interaction, sentiment, temporal, keywords);
   const deepDive = analyzeDeepDive(annotated, interaction, sentiment, temporal);
-  // 核心洞察 = 基础洞察 + 深度洞察中最有代表性的 2 条
+  const trends = analyzeTrends(annotated);
+  // 核心洞察 = 基础洞察 + 深度洞察与趋势分析中最有代表性的结论
   const insights = generateInsights(interaction, sentiment, temporal, intimacy, keywords)
-    .concat(deepDive.insights.slice(0, 2));
+    .concat(deepDive.insights.slice(0, 1), trends.insights.slice(0, 2));
 
   const timeRange = dated.length
     ? {
@@ -931,6 +1207,7 @@ function analyze(messages) {
     keywords,
     stages,
     deepDive,
+    trends,
     intimacy,
     insights
   };
@@ -944,6 +1221,7 @@ module.exports = {
   analyzeKeywords,
   analyzeStages,
   analyzeDeepDive,
+  analyzeTrends,
   calculateIntimacy,
   generateInsights,
   dateKey,

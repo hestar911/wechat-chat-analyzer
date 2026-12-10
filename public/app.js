@@ -247,6 +247,7 @@
       sentiment: renderSentiment,
       temporal: renderTemporal,
       deep: renderDeepDive,
+      trends: renderTrends,
       report: renderReport
     };
     $('#tab-content').innerHTML = (renderers[state.activeTab] || renderOverview)(a);
@@ -675,7 +676,135 @@
   }
 
   // --------------------------------------------------------------------------
-  // 6. 综合报告
+  // 6. 关系趋势：活跃度演变 / 长度演变 / emoji 画像 / 敷衍回复 / 破冰 / 情绪同步
+  // --------------------------------------------------------------------------
+
+  function renderTrends(a) {
+    const tr = a.trends;
+    if (!tr) return '<div class="empty">当前数据不支持趋势分析</div>';
+    const personColor = (name) => {
+      const idx = a.interaction.participants.findIndex((p) => p.name === name);
+      return PERSON_COLORS[idx >= 0 ? idx : 0];
+    };
+
+    // ---- 顶部指标条 ----
+    const trendText = tr.trend
+      ? (tr.trend.direction === 'rising' ? '📈 升温' : tr.trend.direction === 'cooling' ? '📉 降温' : '➖ 平稳')
+      : '—';
+    const perfunctoryWorst = tr.perfunctory.slice().sort((x, y) => y.rate - x.rate)[0];
+    const iceTotal = tr.iceBreakers.reduce((s, x) => s + x.count, 0);
+    const comfortAll = tr.moodSync.byResponder.reduce((s, x) => s + x.comfort, 0);
+    const metrics = `
+      <div class="card-grid grid-4" style="margin-bottom:16px">
+        <div class="metric accent"><div class="label">聊天频率</div><div class="value" style="font-size:20px">${trendText}</div><div class="hint">${tr.trend ? '近段较早期 ' + (tr.trend.changePct > 0 ? '+' : '') + tr.trend.changePct + '%' : '数据跨度不足'}</div></div>
+        <div class="metric blue"><div class="label">最长沉默</div><div class="value">${tr.topSilences.length ? tr.topSilences[0].days + ' 天' : '—'}</div><div class="hint">${iceTotal ? '共 ' + iceTotal + ' 次超一天沉默' : '无超一天沉默'}</div></div>
+        <div class="metric"><div class="label">敷衍回复最多</div><div class="value" style="font-size:15px;padding-top:8px">${perfunctoryWorst && perfunctoryWorst.rate > 0 ? esc(perfunctoryWorst.name) : '—'}</div><div class="hint">${perfunctoryWorst && perfunctoryWorst.rate > 0 ? perfunctoryWorst.rate + '% 为语气词应答' : '无明显敷衍行为'}</div></div>
+        <div class="metric"><div class="label">负面后的安抚率</div><div class="value">${tr.moodSync.total >= 5 ? percent(comfortAll, tr.moodSync.total) + '%' : '—'}</div><div class="hint">${tr.moodSync.total} 次可观察的反应</div></div>
+      </div>`;
+
+    // ---- 活跃度趋势折线 ----
+    const trendCard = tr.trend ? `
+      <section class="card">
+        <h3 class="card-title">聊天频率演变</h3>
+        <p class="card-sub">每${tr.trend.unit}消息量变化 — 判断关系升温还是降温最直接的信号</p>
+        ${C.line([{ name: '消息量', color: '#d9558a', points: tr.trend.buckets.map((b, i) => ({ x: i, y: b.value })) }],
+          { height: 240, area: true, xLabels: tr.trend.buckets.map((b) => b.label), yFormat: (v) => Math.round(v) })}
+        <p class="card-sub">早期均值 ${tr.trend.earlyAvg} 条/${tr.trend.unit} → 近期均值 ${tr.trend.lateAvg} 条/${tr.trend.unit}（${tr.trend.changePct > 0 ? '+' : ''}${tr.trend.changePct}%）</p>
+      </section>` : '<section class="card"><h3 class="card-title">聊天频率演变</h3><div class="empty">数据时间跨度不足，无法计算趋势</div></section>';
+
+    // ---- 消息长度演变双折线 ----
+    const lengthCard = tr.lengthMonths.length >= 2 ? `
+      <section class="card">
+        <h3 class="card-title">消息长度演变</h3>
+        <p class="card-sub">月度平均字数 — 持续变短可能是表达欲下降的信号</p>
+        ${C.line(a.interaction.participants.map((p) => ({
+          name: p.name,
+          color: PERSON_COLORS[a.interaction.participants.indexOf(p) % PERSON_COLORS.length],
+          points: tr.lengthMonths.map((mo, i) => ({ x: i, y: mo.values[p.name] })).filter((pt) => pt.y !== null)
+        })), { height: 240, xLabels: tr.lengthMonths.map((mo) => mo.month), yFormat: (v) => Math.round(v) })}
+      </section>` : '';
+
+    // ---- emoji 画像 ----
+    const emojiCols = tr.emojiProfiles.map((p) => `
+      <div>
+        <div style="font-size:12px;font-weight:650;margin-bottom:6px;color:${personColor(p.name)}">${esc(p.name)} · 共 ${p.total} 个</div>
+        <div class="tag-cloud">${p.top.map((e) => `<span class="tag" title="${e.tone === 'positive' ? '偏正面' : e.tone === 'negative' ? '偏负面' : '中性'}">${e.emoji}<b>${e.count}</b></span>`).join('') || '<div class="empty">很少用 emoji</div>'}</div>
+      </div>`).join('');
+
+    // ---- 敷衍回复率 ----
+    const perfunctoryItems = tr.perfunctory.map((p) => ({
+      label: p.name, value: p.rate, display: p.rate + '% (' + p.count + '/' + p.replies + ')',
+      color: personColor(p.name)
+    }));
+
+    // ---- 冷战破冰 ----
+    const iceItems = tr.iceBreakers.map((x) => ({ label: x.name, value: x.count, color: personColor(x.name) }));
+    const silenceList = tr.topSilences.map((s) => `
+      <div class="extreme-item"><div>${esc(s.date)} 起</div><div class="meta">沉默 ${s.days} 天 · 由 ${esc(s.breaker)} 先开口</div></div>`).join('');
+
+    // ---- 情绪同步 ----
+    const syncRows = tr.moodSync.byResponder.map((r) => `
+      <div class="extreme-item"><div style="font-weight:650">${esc(r.name)} 的反应</div>
+        <div class="meta">安抚 ${r.comfort} 次 · 跟着激动 ${r.escalate} 次 · 中性回应 ${r.neutral} 次${tr.moodSync.total >= 5 ? ' · 安抚率 ' + r.comfortRate + '%' : ''}</div>
+      </div>`).join('');
+
+    // ---- 红包转账 ----
+    const moneyCard = tr.money.length ? `
+      <section class="card">
+        <h3 class="card-title">红包与转账往来</h3>
+        <p class="card-sub">次数统计（金额信息不在文本导出范围内）</p>
+        ${C.hbar(tr.money.flatMap((x) => [
+          { label: x.name + '·红包', value: x.redpacket, color: '#e05353' },
+          { label: x.name + '·转账', value: x.transfer, color: '#38a169' }
+        ]), { labelWidth: 96 })}
+      </section>` : '';
+
+    return `
+      ${metrics}
+
+      <div class="card-grid grid-2">
+        ${trendCard}
+        ${lengthCard || `<section class="card"><h3 class="card-title">消息长度演变</h3><div class="empty">数据跨度不足一个月</div></section>`}
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">emoji 使用画像</h3>
+          <p class="card-sub">高频 emoji 是一个人的情绪口头禅（悬停查看情感倾向）</p>
+          <div class="card-grid grid-2" style="gap:14px">${emojiCols}</div>
+        </section>
+        <section class="card">
+          <h3 class="card-title">敷衍回复率</h3>
+          <p class="card-sub">「嗯 / 哦 / 哈哈」式语气词应答占自己全部回复的比例</p>
+          ${C.hbar(perfunctoryItems, { labelWidth: 76, max: 100 })}
+        </section>
+      </div>
+
+      <div class="card-grid grid-2" style="margin-top:16px">
+        <section class="card">
+          <h3 class="card-title">冷战与破冰</h3>
+          <p class="card-sub">超过 24 小时无消息后，谁先主动开口</p>
+          ${iceTotal ? C.hbar(iceItems, { labelWidth: 76 }) : '<div class="empty">没有出现过超过一天的沉默 👍</div>'}
+          ${silenceList ? `<div class="extreme-list" style="margin-top:10px">${silenceList}</div>` : ''}
+        </section>
+        <section class="card">
+          <h3 class="card-title">情绪同步性</h3>
+          <p class="card-sub">一方出现负面情绪后，另一方的反应是安抚还是跟着激动</p>
+          <div class="extreme-list">${syncRows || '<div class="empty">未观察到可分析的负面→回应序列</div>'}</div>
+        </section>
+      </div>
+
+      ${moneyCard ? `<div class="card-grid grid-1" style="margin-top:16px">${moneyCard}</div>` : ''}
+
+      <section class="card" style="margin-top:16px">
+        <h3 class="card-title">趋势洞察</h3>
+        <p class="card-sub">从时间演化与回应质量中提炼的发现</p>
+        <ul class="insight-list">${tr.insights.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>
+      </section>`;
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. 综合报告
   // --------------------------------------------------------------------------
 
   function renderReport(a) {
@@ -815,7 +944,7 @@
 
       const content = [
         renderOverview(a), renderInteraction(a), renderSentiment(a),
-        renderTemporal(a), renderDeepDive(a), renderReport(a)
+        renderTemporal(a), renderDeepDive(a), renderTrends(a), renderReport(a)
       ].join('<div style="height:12px"></div>');
 
       const now = new Date().toLocaleString('zh-CN');
