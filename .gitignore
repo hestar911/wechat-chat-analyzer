@@ -20,3 +20,6 @@ Thumbs.db
 .DS_Store
 # WorkBuddy 工作区数据（本地工作日志等）
 .workbuddy/
+
+# ===== AI 配置（含用户 API Key，绝不上传）=====
+config/

@@ -21,6 +21,7 @@ const { spawn } = require('child_process');
 const { parseChat } = require('./src/parsers');
 const { analyze } = require('./src/analyzer');
 const { generateDemoMessages, generateDemoTXT } = require('./src/demo');
+const ai = require('./src/ai');
 
 /** 默认端口 4790（4780 已被「每日便签」桌面程序占用）；可用环境变量 PORT 覆盖 */
 const FIXED_PORT = process.env.PORT ? Number(process.env.PORT) : null;
@@ -399,6 +400,51 @@ async function handleAPI(req, res, pathname) {
       return sendJSON(res, 200, { path: filePath });
     } catch (err) {
       return sendJSON(res, 500, { error: `报告保存失败：${err.message}` });
+    }
+  }
+
+  // ---------------- AI 辅助解读（可选，密钥只存本机 config/ai.json） ----------------
+
+  // AI 配置状态：是否已配置、服务商清单（不回传密钥明文）
+  if (pathname === '/api/ai/status' && req.method === 'GET') {
+    const cfg = ai.loadConfig();
+    return sendJSON(res, 200, {
+      configured: !!cfg,
+      provider: cfg ? cfg.provider : null,
+      model: cfg ? (cfg.model || ai.PROVIDERS[cfg.provider].model) : null,
+      keyMasked: cfg ? ai.maskKey(cfg.apiKey) : null,
+      providers: Object.entries(ai.PROVIDERS).map(([id, p]) => ({
+        id, label: p.label, model: p.model, keyUrl: p.keyUrl
+      }))
+    });
+  }
+
+  // 保存 AI 配置（服务商 + 免费密钥）
+  if (pathname === '/api/ai/config' && req.method === 'POST') {
+    try {
+      const body = JSON.parse((await readBody(req)).toString('utf8'));
+      const provider = String(body.provider || '');
+      const apiKey = String(body.apiKey || '').trim();
+      if (!ai.PROVIDERS[provider]) return sendJSON(res, 400, { error: '未知的服务商。' });
+      if (!apiKey) return sendJSON(res, 400, { error: 'API Key 不能为空。' });
+      ai.saveConfig({ provider, apiKey, model: ai.PROVIDERS[provider].model });
+      return sendJSON(res, 200, { ok: true, keyMasked: ai.maskKey(apiKey) });
+    } catch (err) {
+      return sendJSON(res, 400, { error: `保存配置失败：${err.message}` });
+    }
+  }
+
+  // 生成 AI 解读：前端把当前分析结果发回来，服务端提炼聚合摘要调用大模型
+  if (pathname === '/api/ai/interpret' && req.method === 'POST') {
+    try {
+      const body = JSON.parse((await readBody(req)).toString('utf8'));
+      if (!body.analysis || body.analysis.error) {
+        return sendJSON(res, 400, { error: '没有可用的分析结果，请先导入聊天数据。' });
+      }
+      const result = await ai.interpret(body.analysis, { names: body.names });
+      return sendJSON(res, 200, result);
+    } catch (err) {
+      return sendJSON(res, 500, { error: err.message });
     }
   }
 

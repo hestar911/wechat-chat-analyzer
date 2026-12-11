@@ -67,6 +67,14 @@
     return data;
   }
 
+  /** GET JSON 到本地服务 */
+  async function getJSON(url) {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
   /** 数字千分位 */
   function fmtNumber(n) {
     return Number(n || 0).toLocaleString('zh-CN');
@@ -846,6 +854,32 @@
       color: ['#d9558a', '#e08a5b', '#5a9bd4', '#38a169'][i % 4]
     }));
 
+    // AI 解读卡片：异步拉取配置状态填充（渲染后 0ms 调度）
+    const aiCard = `
+      <section class="card" style="margin-top:16px">
+        <h3 class="card-title">🤖 AI 解读</h3>
+        <p class="card-sub">调用免费大模型生成自然语言解读 · 只发送聚合统计数据，不发送聊天原文 · 密钥仅存本机 config/ai.json</p>
+        <div id="ai-status" class="ai-status">正在检查 AI 配置…</div>
+        <div id="ai-config" class="ai-config" hidden>
+          <div class="ai-row">
+            <select id="ai-provider" class="ai-input"></select>
+            <a id="ai-key-url" class="ai-link" href="#" target="_blank" rel="noreferrer">免费获取 API Key ↗</a>
+          </div>
+          <div class="ai-row">
+            <input id="ai-key-input" type="password" class="ai-input" placeholder="粘贴 API Key（只保存在你本机）" autocomplete="off">
+            <button id="btn-ai-save" class="btn btn-secondary">保存密钥</button>
+          </div>
+        </div>
+        <div class="ai-actions">
+          <button id="btn-ai-run" class="btn btn-primary">生成 AI 解读</button>
+          <button id="btn-ai-toggle" class="btn btn-secondary" hidden>修改配置</button>
+        </div>
+        <div id="ai-result" class="ai-result" hidden></div>
+      </section>`;
+
+    // 卡片已随 HTML 渲染，稍后在 refreshAICard 中异步填充配置状态并绑定按钮
+    setTimeout(() => refreshAICard(a), 0);
+
     const stageRows = a.stages.map((s) => `
       <div class="stage-item">
         <div class="stage-num">${s.index}</div>
@@ -857,7 +891,9 @@
       </div>`).join('');
 
     return `
-      <section class="card">
+      ${aiCard}
+
+      <section class="card" style="margin-top:16px">
         <h3 class="card-title">关系阶段划分</h3>
         <p class="card-sub">按时间均分为四段，结合消息密度与情绪命名</p>
         <div class="stage-list">${stageRows || '<div class="empty">数据时间跨度太短，无法划分阶段</div>'}</div>
@@ -895,6 +931,106 @@
           说明：本报告基于词典与统计方法生成，结果仅供情感回顾参考，不构成对关系的客观评判。
         </p>
       </section>`;
+  }
+
+  // ==========================================================================
+  // AI 辅助解读（免费大模型，可选功能）
+  // ==========================================================================
+
+  /** 拉取 AI 配置状态并填充卡片（服务商下拉框 / 密钥状态 / 按钮绑定） */
+  async function refreshAICard(analysis) {
+    const statusEl = $('#ai-status');
+    if (!statusEl) return;   // 用户已切走标签页，放弃填充
+
+    let status;
+    try {
+      status = await getJSON('/api/ai/status');
+    } catch {
+      statusEl.textContent = '无法连接本地服务，AI 解读不可用。';
+      return;
+    }
+
+    // 服务商下拉框（只在第一次填充）
+    const select = $('#ai-provider');
+    if (select && !select.options.length) {
+      for (const p of status.providers) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.label;
+        select.appendChild(opt);
+      }
+      // 切换服务商时同步「获取 Key」链接
+      select.addEventListener('change', () => {
+        const p = status.providers.find((x) => x.id === select.value);
+        if (p) $('#ai-key-url').href = p.keyUrl;
+      });
+    }
+
+    // 状态行 + 表单显隐
+    const cfgBox = $('#ai-config');
+    const toggleBtn = $('#btn-ai-toggle');
+    if (status.configured) {
+      statusEl.innerHTML = `✅ 已配置：<b>${esc(status.provider)}</b>（${esc(status.model)}）· 密钥 <code>${esc(status.keyMasked)}</code>`;
+      cfgBox.hidden = true;
+      toggleBtn.hidden = false;
+    } else {
+      statusEl.innerHTML = '⚠️ 尚未配置。下方选择服务商并填入 <b>免费</b> API Key（注册即送，见链接），密钥只保存在本机。';
+      cfgBox.hidden = false;
+      toggleBtn.hidden = true;
+      const first = status.providers[0];
+      if (first) $('#ai-key-url').href = first.keyUrl;
+    }
+
+    // ---- 事件绑定（幂等：先解除旧绑定） ----
+    const runBtn = $('#btn-ai-run');
+    runBtn.onclick = null;
+    runBtn.onclick = () => runAIInterpret(analysis);
+
+    const saveBtn = $('#btn-ai-save');
+    saveBtn.onclick = null;
+    saveBtn.onclick = async () => {
+      const provider = $('#ai-provider').value;
+      const apiKey = $('#ai-key-input').value.trim();
+      if (!apiKey) { toast('请先粘贴 API Key', 'error'); return; }
+      try {
+        await postJSON('/api/ai/config', { provider, apiKey });
+        toast('密钥已保存（仅本机）', 'ok');
+        refreshAICard(analysis);
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    };
+
+    if (toggleBtn) {
+      toggleBtn.onclick = null;
+      toggleBtn.onclick = () => { cfgBox.hidden = !cfgBox.hidden; };
+    }
+  }
+
+  /** 调用后端生成 AI 解读并展示 */
+  async function runAIInterpret(analysis) {
+    const resultEl = $('#ai-result');
+    const runBtn = $('#btn-ai-run');
+    if (!resultEl || !analysis) return;
+
+    runBtn.disabled = true;
+    runBtn.textContent = 'AI 思考中…（约 10~30 秒）';
+    resultEl.hidden = false;
+    resultEl.className = 'ai-result loading';
+    resultEl.textContent = '正在把聚合统计交给大模型解读…';
+
+    try {
+      const names = (analysis.interaction.participants || []).map((p) => p.name);
+      const data = await postJSON('/api/ai/interpret', { analysis, names });
+      resultEl.className = 'ai-result';
+      resultEl.textContent = data.text;
+    } catch (e) {
+      resultEl.className = 'ai-result error';
+      resultEl.textContent = '❌ ' + e.message;
+    } finally {
+      runBtn.disabled = false;
+      runBtn.textContent = '重新生成解读';
+    }
   }
 
   // ==========================================================================

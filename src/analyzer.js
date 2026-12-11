@@ -1205,6 +1205,25 @@ const FRIEND_WORDS = [
 ];
 
 /**
+ * 情侣专属强信号词：出现即极强暗示恋爱关系（身份称谓 / 婚恋里程碑）。
+ * 直接对全量消息计数，权重远高于一般亲密表达。
+ */
+const COUPLE_EXCLUSIVE_WORDS = [
+  '男朋友', '女朋友', '对象', '老婆', '老公', '媳妇', '媳妇儿',
+  '结婚', '领证', '求婚', '婚礼', '异地', '脱单', '官宣', '处对象', '见家长'
+];
+
+/**
+ * 一般亲密表达词：恋爱高频但朋友偶用的词汇。
+ * 同样直接对全量消息计数（不再依赖 top-20 关键词表，避免被其他话题挤出而漏计）。
+ */
+const INTIMATE_WORDS = [
+  '想你', '爱你', '喜欢你', '抱抱', '亲亲', '亲一口', '么么', '么么哒', 'mua',
+  '想见你', '吻', '贴贴', '牵手', '拥抱', '心肝', '宝儿', '我的宝', '想抱着你',
+  '撒娇', '心疼你', '爱你哟', '爱死你', '好喜欢你', '亲亲抱抱'
+];
+
+/**
  * 关系判定主函数：用可解释的加权信号给每种关系类型打分，
  * softmax 归一化得到置信度，并输出正反证据供用户核查。
  */
@@ -1225,12 +1244,13 @@ function classifyRelationship(messages, ctx) {
   const familyCount = countWords(FAMILY_WORDS);
   const friendWordCount = countWords(FRIEND_WORDS);
   const laughCount = countWords(['哈哈', '笑死', '233', 'hhh']);
-  const heartEmoji = countWords(['❤️', '❤', '💕', '💖', '💗', '💘', '💞', '💓', '🥰', '😍']);
+  const heartEmoji = countWords(['❤️', '❤', '💕', '💖', '💗', '💘', '💞', '💓', '🥰', '😍', '😘', '💋']);
+
+  // 亲密表达与情侣专属词：直接对全量消息计数（不依赖 top-20 关键词，避免漏计）
+  const intimateDirect = countWords(INTIMATE_WORDS);
+  const exclusiveCount = countWords(COUPLE_EXCLUSIVE_WORDS);
 
   // ---------- 从既有统计中复用的亲密信号 ----------
-  const intimateSet = new Set(['想你', '爱你', '爱你哟', '宝贝', '亲爱的', '抱抱', '亲亲', '永远', '一辈子', '老公', '老婆']);
-  const intimateCount = keywords.keyPhrases
-    .filter((p) => intimateSet.has(p.word)).reduce((s, p) => s + p.count, 0);
   const petNameTotal = deepDive.petNames.reduce((s, p) => s + p.count, 0);
   const greetingTotal = deepDive.greetings.reduce((s, g) => s + g.morning + g.night, 0);
   const dailyAvg = temporal.avgPerActiveDay || 0;
@@ -1240,16 +1260,27 @@ function classifyRelationship(messages, ctx) {
   // ---------- 信号强度归一化：按「每百条文本消息出现次数」衡量 ----------
   const textCount = messages.filter((m) => m.type === 'text').length || 1;
   const I = (n) => (n / textCount) * 100;
-  const petI = I(petNameTotal), intI = I(intimateCount), heartI = I(heartEmoji);
+  const petI = I(petNameTotal), intI = I(intimateDirect), heartI = I(heartEmoji);
+  const exclI = I(exclusiveCount);
   const laughI = I(laughCount), workI = I(workCount);
   const familyI = I(familyCount), friendI = I(friendWordCount);
   const gpd = greetingTotal / (temporal.activeDays || 1);   // 每活跃天的问候数
 
-  // ---------- 各类型计分（每项信号单独封顶，避免单项爆炸压平区分度） ----------
+  // ---------- 情侣计分（门槛调低 + 信号面拓宽） ----------
+  // 专属词权重最高；一般亲密表达与爱称按强度累加；问候 / 秒回 / 均衡 / 深夜作加分项
   const couple = Math.min(100,
-    Math.min(40, petI * 4) + Math.min(35, intI * 3) +
-    Math.min(15, gpd * 8) + Math.min(15, heartI * 3) +
-    Math.min(10, temporal.lateNightRatio * 0.5));
+    Math.min(28, petI * 3.5) +           // 爱称
+    Math.min(38, intI * 2.2) +           // 一般亲密表达（想你/抱抱/亲亲…）
+    Math.min(24, exclI * 5) +            // 情侣专属词（老公老婆/对象/结婚…）
+    Math.min(14, gpd * 7) +              // 早晚安仪式感
+    Math.min(14, heartI * 2.5) +         // ❤️ 类表情
+    Math.min(6, temporal.lateNightRatio * 0.4) +
+    (replyFast ? 5 : 0) + (interaction.balanceScore > 70 ? 4 : 0));
+
+  // ---------- 朋友类分数抑制：情侣同样高频「哈哈哈」「约饭」， ----------
+  // 若已出现明显情侣信号，则朋友 / 密友解释要让位，避免误判
+  const coupleSignals = petNameTotal + intimateDirect + exclusiveCount;
+  const friendDamp = coupleSignals >= 8 ? 0.5 : coupleSignals >= 3 ? 0.75 : 1;
 
   // 暧昧 = 行为信号（问候 / 深夜 / 秒回 / 均衡）但缺少强情侣专属信号；
   // 当爱称与亲密表达已经很浓时按 0.55 抑制，避免与情侣并列
@@ -1258,24 +1289,25 @@ function classifyRelationship(messages, ctx) {
     (interaction.balanceScore > 70 ? 10 : 0) + (replyFast ? 12 : 0) +
     Math.min(8, heartI * 1.5) + Math.min(10, dailyAvg * 0.4));
   const ambiguous = Math.round(ambiguousBase *
-    (petNameTotal > 5 || intimateCount > 10 ? 0.55 : 1));
+    (coupleSignals > 10 || exclusiveCount > 2 ? 0.55 : 1));
 
-  // 密友：朋友活动词 + 高频大笑 + 高频互动
+  // 密友：朋友活动词 + 高频大笑 + 高频互动（乘以情侣信号抑制系数）
   const closeScore = Math.min(100,
     Math.min(45, friendI * 4) + Math.min(35, laughI * 2.5) +
     Math.min(20, dailyAvg * 0.5) + (interaction.balanceScore > 70 ? 10 : 0));
-  const close_friends = closeScore;
+  const close_friends = Math.round(closeScore * friendDamp);
   // 普通朋友 = 相同信号的较低频解释：互动越频繁越偏向「密友」
   const friends = Math.min(100,
-    Math.round(closeScore * (dailyAvg >= 8 ? 0.6 : 0.95) + (dailyAvg < 6 ? 10 : 0)));
+    Math.round(closeScore * (dailyAvg >= 8 ? 0.6 : 0.95) * friendDamp + (dailyAvg < 6 ? 10 : 0)));
 
-  const colleagues = Math.min(100,
+  // 工作类同样受情侣信号抑制：「上班 / 下班」等弱工作词情侣聊天中也高频出现
+  const colleagues = Math.round(Math.min(100,
     Math.min(60, workI * 2.5) + (dailyAvg < 10 ? 10 : 0) +
-    (intimateCount === 0 && petNameTotal === 0 ? 10 : 0));
+    (intimateDirect === 0 && petNameTotal === 0 ? 10 : 0)) * friendDamp);
 
   const family = Math.min(100,
     Math.min(50, familyI * 6) + Math.min(15, temporal.activeDays * 0.2) +
-    (intimateCount === 0 && petNameTotal === 0 && greetingTotal < 10 ? 8 : 0));
+    (intimateDirect === 0 && petNameTotal === 0 && greetingTotal < 10 ? 8 : 0));
 
   const scores = { couple, ambiguous, close_friends, friends, colleagues, family };
 
@@ -1292,7 +1324,8 @@ function classifyRelationship(messages, ctx) {
   // ---------- 证据生成（正证据支持判定，反证据为竞争类型的最强信号） ----------
   const signalPool = [
     { text: `爱称共出现 ${petNameTotal} 次（如「${deepDive.petNames[0] ? deepDive.petNames[0].name : ''}」）`, supports: ['couple', 'ambiguous'], weight: petNameTotal * 4 },
-    { text: `「想你 / 爱你 / 抱抱」等亲密表达 ${intimateCount} 次`, supports: ['couple', 'ambiguous'], weight: intimateCount * 3 },
+    { text: `「想你 / 爱你 / 抱抱 / 亲亲」等亲密表达 ${intimateDirect} 次`, supports: ['couple', 'ambiguous'], weight: intimateDirect * 3 },
+    { text: `情侣专属词（对象 / 老公老婆 / 结婚 / 异地等）出现 ${exclusiveCount} 次`, supports: ['couple'], weight: exclusiveCount * 5 },
     { text: `早安 / 晚安问候合计 ${greetingTotal} 次`, supports: ['couple', 'ambiguous'], weight: greetingTotal * 1.5 },
     { text: `深夜消息占比 ${temporal.lateNightRatio}%，有较多夜间长谈`, supports: ['couple', 'ambiguous'], weight: temporal.lateNightRatio },
     { text: `❤️ 类表情 ${heartEmoji} 次`, supports: ['couple', 'ambiguous'], weight: heartEmoji * 1.5 },
