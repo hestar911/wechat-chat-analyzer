@@ -333,6 +333,35 @@ button { cursor: pointer; }
 .insight-list li.flag-red { color: #c0564f; }
 .insight-list li.flag-red::before { content: '●'; color: #e05353; }
 
+/* 关系判定卡 */
+.rel-card { border-left: 4px solid var(--accent); }
+.rel-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 12px; }
+.rel-badge {
+  font-size: 22px; font-weight: 800; color: var(--accent);
+  background: rgba(217, 85, 138, 0.08); border: 1px solid rgba(217, 85, 138, 0.25);
+  border-radius: 12px; padding: 10px 22px; white-space: nowrap;
+}
+.rel-conf { font-size: 13.5px; color: var(--text); }
+.rel-conf b { color: var(--accent); font-size: 16px; }
+.rel-hint { color: var(--text-3); font-size: 12px; }
+.rel-caveats { font-size: 11.5px; color: #c0564f; margin-top: 4px; }
+.rel-evidence { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.rel-col-title { font-size: 12px; font-weight: 650; margin-bottom: 6px; color: var(--text-2); }
+.rel-col ul { list-style: none; padding: 0; margin: 0; }
+.rel-col li {
+  font-size: 12.5px; line-height: 1.6; padding: 4px 0 4px 18px; position: relative;
+  border-bottom: 1px dashed var(--border); color: var(--text-2);
+}
+.rel-col li::before { content: '✓'; position: absolute; left: 2px; color: var(--green, #38a169); font-weight: 700; }
+.rel-col:last-child li::before { content: '✕'; color: #e05353; }
+.rel-scores { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.rel-score {
+  font-size: 11.5px; padding: 4px 10px; border-radius: 20px;
+  background: var(--surface-2, #f0f2f5); color: var(--text-2);
+  border: 1px solid var(--border);
+}
+.rel-score.on { background: rgba(217, 85, 138, 0.1); color: var(--accent); border-color: rgba(217, 85, 138, 0.4); font-weight: 700; }
+
 /* 对话双方对比 */
 .person-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .person-card {

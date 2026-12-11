@@ -286,11 +286,36 @@
       display: p.messageRatio + '%'
     }));
 
+    // ---- 关系判定卡：先说清这是什么关系，再谈其他 ----
+    const rel = a.relationship;
+    const relCard = rel ? `
+      <section class="card rel-card">
+        <div class="rel-head">
+          <div class="rel-badge">${esc(rel.label)}</div>
+          <div class="rel-meta">
+            <div class="rel-conf">判定置信度 <b>${rel.confidence}%</b><span class="rel-hint"> · ${esc(rel.hint)}</span></div>
+            <div class="rel-caveats">${rel.caveats.map((c) => '⚠️ ' + esc(c)).join('<br>')}</div>
+          </div>
+        </div>
+        <div class="rel-evidence">
+          <div class="rel-col">
+            <div class="rel-col-title">支持证据</div>
+            ${rel.evidence.positive.length ? `<ul>${rel.evidence.positive.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : '<div class="empty">信号不足</div>'}
+          </div>
+          <div class="rel-col">
+            <div class="rel-col-title">反证 / 竞争特征</div>
+            ${rel.evidence.negative.length ? `<ul>${rel.evidence.negative.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : '<div class="empty">无明显反证</div>'}
+          </div>
+        </div>
+        <div class="rel-scores">${rel.scores.map((s) => `<span class="rel-score${s.type === rel.type ? ' on' : ''}">${esc({ couple: '情侣', ambiguous: '暧昧期', close_friends: '密友', friends: '朋友', colleagues: '同事 / 同学', family: '家人' }[s.type])} ${s.score}</span>`).join('')}</div>
+      </section>` : '';
+
     return `
-      <div class="card-grid grid-12-8">
+      ${relCard}
+      <div class="card-grid grid-12-8" style="margin-top:16px">
         <section class="card">
-          <h3 class="card-title">关系亲密度</h3>
-          <p class="card-sub">综合互动平衡、回应速度、情绪、连续性与情感表达五个维度</p>
+          <h3 class="card-title">${esc(it.title || '关系亲密度')}</h3>
+          <p class="card-sub">综合互动平衡、回应速度、情绪、连续性与情感表达五个维度${rel ? '（措辞已按「' + esc(rel.label) + '」关系调整）' : ''}</p>
           <div class="intimacy-box">
             <div style="width:220px;flex:0 0 220px">${C.gauge(it.score)}</div>
             <div class="intimacy-meta">
@@ -861,7 +886,7 @@
 
       <section class="card" style="margin-top:16px">
         <h3 class="card-title">评分说明</h3>
-        <p class="card-sub">亲密度各分项权重与得分</p>
+        <p class="card-sub">${esc(a.intimacy.title || '亲密度')}各分项权重与得分${a.relationship ? '（已按「' + esc(a.relationship.label) + '」关系解读）' : ''}</p>
         <div class="metric-row">${a.intimacy.components.map((c) => `
           <div class="metric"><div class="label">${esc(c.name)} · 权重 ${Math.round(c.weight * 100)}%</div>
             <div class="value">${Math.round(c.score)}</div><div class="hint">满分 100</div></div>

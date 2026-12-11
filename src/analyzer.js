@@ -488,8 +488,8 @@ function analyzeStages(messages, dailySentiment) {
   return stages;
 }
 
-/** 综合亲密度评分（0~100）及分项拆解 */
-function calculateIntimacy(interaction, sentiment, temporal, keywords) {
+/** 综合亲密度评分（0~100）及分项拆解；等级措辞随关系类型变化 */
+function calculateIntimacy(interaction, sentiment, temporal, keywords, relationship) {
   const components = [];
 
   // ① 互动平衡度 20%
@@ -518,20 +518,28 @@ function calculateIntimacy(interaction, sentiment, temporal, keywords) {
   components.push({ name: '情感表达', weight: 0.15, score: round(expressionScore, 1) });
 
   const total = round(components.reduce((sum, c) => sum + c.score * c.weight, 0), 1);
+  // 等级措辞按关系类型选取：同样 70 分在情侣是「关系稳固」，在朋友是「相处融洽」
+  const levels = INTIMACY_LEVELS[(relationship && relationship.type) || 'couple'];
   let level;
-  if (total >= 80) level = '非常亲密';
-  else if (total >= 65) level = '关系稳固';
-  else if (total >= 50) level = '温和相处';
-  else if (total >= 35) level = '略有疏离';
-  else level = '需要关注';
+  if (total >= 80) level = levels[0];
+  else if (total >= 65) level = levels[1];
+  else if (total >= 50) level = levels[2];
+  else if (total >= 35) level = levels[3];
+  else level = levels[4];
 
-  return { score: total, level, components };
+  return { score: total, level, components, title: (relationship && relationship.intimacyTitle) || '恋爱亲密度' };
 }
 
 /** 生成一句话洞察 */
-function generateInsights(interaction, sentiment, temporal, intimacy, keywords) {
+function generateInsights(interaction, sentiment, temporal, intimacy, keywords, relationship) {
   const insights = [];
   const [first, second] = interaction.participants;
+
+  // 判定结论放在洞察最前面：先说清这是什么关系，再谈其他发现
+  if (relationship) {
+    const ev = relationship.evidence.positive[0];
+    insights.push(`关系判定为「${relationship.label}」（置信度 ${relationship.confidence}%）${ev ? '，主要依据：' + ev : ''}。`);
+  }
 
   if (first && second) {
     const diff = Math.abs(first.messageRatio - second.messageRatio);
@@ -1152,6 +1160,183 @@ function analyzeTrends(messages) {
 }
 
 // ============================================================================
+// G. 关系判定：先判断两人是什么关系，再做对应解读（不做先入为主的情侣假设）
+// ============================================================================
+
+/** 关系类型定义与各类型下的亲密度措辞 */
+const REL_TYPES = {
+  couple: { label: '情侣', hint: '恋爱关系', intimacyTitle: '恋爱亲密度' },
+  ambiguous: { label: '暧昧期', hint: '互有好感的过渡阶段', intimacyTitle: '暧昧指数' },
+  close_friends: { label: '密友', hint: '无话不谈的好朋友', intimacyTitle: '友谊指数' },
+  friends: { label: '朋友', hint: '日常朋友往来', intimacyTitle: '友谊指数' },
+  colleagues: { label: '同事 / 同学', hint: '工作或学习伙伴', intimacyTitle: '合作融洽度' },
+  family: { label: '家人', hint: '亲情关系', intimacyTitle: '亲情指数' }
+};
+
+/** 不同关系类型下亲密度等级的措辞（分数阈值一致，说法随关系变化） */
+const INTIMACY_LEVELS = {
+  couple: ['非常亲密', '关系稳固', '温和相处', '略有疏离', '需要关注'],
+  ambiguous: ['互动热络', '互有好感', '不温不火', '渐渐转淡', '几无交集'],
+  close_friends: ['无话不谈', '相处默契', '常有联系', '偶有联系', '渐行渐远'],
+  friends: ['走得极近', '相处融洽', '日常来往', '偶有寒暄', '几乎断联'],
+  colleagues: ['配合默契', '沟通顺畅', '例行沟通', '偶有交流', '交流不畅'],
+  family: ['亲密无间', '常来常往', '时有联系', '联系较少', '疏于联系']
+};
+
+/** 工作 / 学习事务词（同事同学信号） */
+const WORK_WORDS = [
+  '开会', '加班', '领导', '老板', '甲方', '项目', '需求', '文档', '方案',
+  '周报', '汇报', '上班', '下班', '打卡', '工资', 'offer', '面试', '上线',
+  '评审', '绩效', '对接', '排期', 'bug', '同事', '部门', '客户', '会议',
+  '简历', '作业', '考试', '老师', '上课', '自习', '绩点', '论文', '实习',
+  '导师', 'deadline', '周会', '答辩'
+];
+
+/** 家庭话题词（家人信号） */
+const FAMILY_WORDS = [
+  '妈妈', '爸爸', '老妈', '老爸', '我妈', '我爸', '我们家', '家里', '回家',
+  '爷爷', '奶奶', '外婆', '外公', '姥姥', '姥爷', '过年', '中秋', '团圆'
+];
+
+/** 朋友活动词（朋友信号） */
+const FRIEND_WORDS = [
+  '开黑', '上号', '游戏', '打球', '聚餐', '聚会', '剧本杀', '桌游',
+  '喝一杯', '篮球', '足球', '约饭', '王者', '吃鸡', '双排', '五排'
+];
+
+/**
+ * 关系判定主函数：用可解释的加权信号给每种关系类型打分，
+ * softmax 归一化得到置信度，并输出正反证据供用户核查。
+ */
+function classifyRelationship(messages, ctx) {
+  const { interaction, sentiment, temporal, keywords, deepDive } = ctx;
+
+  // ---------- 词频统计（大小写不敏感，避免 'Bug' 漏计） ----------
+  const countWords = (words) => {
+    let n = 0;
+    for (const m of messages) {
+      if (m.type !== 'text') continue;
+      const t = String(m.content || '').toLowerCase();
+      for (const w of words) n += (t.match(new RegExp(escapeRegExp(w.toLowerCase()), 'g')) || []).length;
+    }
+    return n;
+  };
+  const workCount = countWords(WORK_WORDS);
+  const familyCount = countWords(FAMILY_WORDS);
+  const friendWordCount = countWords(FRIEND_WORDS);
+  const laughCount = countWords(['哈哈', '笑死', '233', 'hhh']);
+  const heartEmoji = countWords(['❤️', '❤', '💕', '💖', '💗', '💘', '💞', '💓', '🥰', '😍']);
+
+  // ---------- 从既有统计中复用的亲密信号 ----------
+  const intimateSet = new Set(['想你', '爱你', '爱你哟', '宝贝', '亲爱的', '抱抱', '亲亲', '永远', '一辈子', '老公', '老婆']);
+  const intimateCount = keywords.keyPhrases
+    .filter((p) => intimateSet.has(p.word)).reduce((s, p) => s + p.count, 0);
+  const petNameTotal = deepDive.petNames.reduce((s, p) => s + p.count, 0);
+  const greetingTotal = deepDive.greetings.reduce((s, g) => s + g.morning + g.night, 0);
+  const dailyAvg = temporal.avgPerActiveDay || 0;
+  const replyFast = interaction.overallMedianReplySeconds > 0 &&
+    interaction.overallMedianReplySeconds < 300;
+
+  // ---------- 信号强度归一化：按「每百条文本消息出现次数」衡量 ----------
+  const textCount = messages.filter((m) => m.type === 'text').length || 1;
+  const I = (n) => (n / textCount) * 100;
+  const petI = I(petNameTotal), intI = I(intimateCount), heartI = I(heartEmoji);
+  const laughI = I(laughCount), workI = I(workCount);
+  const familyI = I(familyCount), friendI = I(friendWordCount);
+  const gpd = greetingTotal / (temporal.activeDays || 1);   // 每活跃天的问候数
+
+  // ---------- 各类型计分（每项信号单独封顶，避免单项爆炸压平区分度） ----------
+  const couple = Math.min(100,
+    Math.min(40, petI * 4) + Math.min(35, intI * 3) +
+    Math.min(15, gpd * 8) + Math.min(15, heartI * 3) +
+    Math.min(10, temporal.lateNightRatio * 0.5));
+
+  // 暧昧 = 行为信号（问候 / 深夜 / 秒回 / 均衡）但缺少强情侣专属信号；
+  // 当爱称与亲密表达已经很浓时按 0.55 抑制，避免与情侣并列
+  const ambiguousBase = Math.min(100,
+    Math.min(20, gpd * 6) + Math.min(15, temporal.lateNightRatio * 0.5) +
+    (interaction.balanceScore > 70 ? 10 : 0) + (replyFast ? 12 : 0) +
+    Math.min(8, heartI * 1.5) + Math.min(10, dailyAvg * 0.4));
+  const ambiguous = Math.round(ambiguousBase *
+    (petNameTotal > 5 || intimateCount > 10 ? 0.55 : 1));
+
+  // 密友：朋友活动词 + 高频大笑 + 高频互动
+  const closeScore = Math.min(100,
+    Math.min(45, friendI * 4) + Math.min(35, laughI * 2.5) +
+    Math.min(20, dailyAvg * 0.5) + (interaction.balanceScore > 70 ? 10 : 0));
+  const close_friends = closeScore;
+  // 普通朋友 = 相同信号的较低频解释：互动越频繁越偏向「密友」
+  const friends = Math.min(100,
+    Math.round(closeScore * (dailyAvg >= 8 ? 0.6 : 0.95) + (dailyAvg < 6 ? 10 : 0)));
+
+  const colleagues = Math.min(100,
+    Math.min(60, workI * 2.5) + (dailyAvg < 10 ? 10 : 0) +
+    (intimateCount === 0 && petNameTotal === 0 ? 10 : 0));
+
+  const family = Math.min(100,
+    Math.min(50, familyI * 6) + Math.min(15, temporal.activeDays * 0.2) +
+    (intimateCount === 0 && petNameTotal === 0 && greetingTotal < 10 ? 8 : 0));
+
+  const scores = { couple, ambiguous, close_friends, friends, colleagues, family };
+
+  // ---------- 选出最高分类型，softmax 计算置信度 ----------
+  const ranked = Object.entries(scores)
+    .map(([type, score]) => ({ type, score: round(score, 1) }))
+    .sort((a, b) => b.score - a.score);
+  const top = ranked[0];
+  const T = 12;   // 温度参数：分数差 25 分以上即给出高置信度
+  const expSum = ranked.reduce((s, r) => s + Math.exp(r.score / T), 0);
+  let confidence = Math.round((Math.exp(top.score / T) / (expSum || 1)) * 100);
+  confidence = Math.min(95, confidence);
+
+  // ---------- 证据生成（正证据支持判定，反证据为竞争类型的最强信号） ----------
+  const signalPool = [
+    { text: `爱称共出现 ${petNameTotal} 次（如「${deepDive.petNames[0] ? deepDive.petNames[0].name : ''}」）`, supports: ['couple', 'ambiguous'], weight: petNameTotal * 4 },
+    { text: `「想你 / 爱你 / 抱抱」等亲密表达 ${intimateCount} 次`, supports: ['couple', 'ambiguous'], weight: intimateCount * 3 },
+    { text: `早安 / 晚安问候合计 ${greetingTotal} 次`, supports: ['couple', 'ambiguous'], weight: greetingTotal * 1.5 },
+    { text: `深夜消息占比 ${temporal.lateNightRatio}%，有较多夜间长谈`, supports: ['couple', 'ambiguous'], weight: temporal.lateNightRatio },
+    { text: `❤️ 类表情 ${heartEmoji} 次`, supports: ['couple', 'ambiguous'], weight: heartEmoji * 1.5 },
+    { text: `高频「哈哈哈」式互动 ${laughCount} 次，朋友式轻松氛围`, supports: ['close_friends', 'friends'], weight: laughCount * 0.8 },
+    { text: `朋友活动词（开黑 / 聚会 / 约饭等）${friendWordCount} 次`, supports: ['close_friends', 'friends'], weight: friendWordCount * 2.5 },
+    { text: `工作 / 学习事务词 ${workCount} 次，话题偏事务性`, supports: ['colleagues'], weight: workCount * 2.5 },
+    { text: `家庭话题词 ${familyCount} 次`, supports: ['family'], weight: familyCount * 3 },
+    { text: `中位回复仅 ${interaction.overallMedianReplyText}，即时回应说明关系紧密`, supports: ['couple', 'ambiguous', 'close_friends'], weight: replyFast ? 10 : 0 },
+    { text: `日均消息 ${dailyAvg} 条，互动频率高`, supports: ['couple', 'ambiguous', 'close_friends'], weight: Math.min(15, dailyAvg * 0.4) }
+  ].filter((s) => s.weight > 0);
+
+  const positive = signalPool
+    .filter((s) => s.supports.includes(top.type))
+    .sort((a, b) => b.weight - a.weight).slice(0, 5).map((s) => s.text);
+  const competing = ranked[1];
+  const negative = signalPool
+    .filter((s) => s.supports.includes(competing.type) && !s.supports.includes(top.type))
+    .sort((a, b) => b.weight - a.weight).slice(0, 3).map((s) => s.text + `（${REL_TYPES[competing.type].label}特征）`);
+
+  // ---------- 例外提示 ----------
+  const caveats = [];
+  if (interaction.participants.length > 2) {
+    caveats.push(`检测到 ${interaction.participants.length} 位参与者（可能含系统消息发送者），双人关系判定仅供参考`);
+  }
+  if (messages.length < 50) {
+    caveats.push('消息样本较少，判定结果置信度有限');
+  }
+  if (confidence < 55) {
+    caveats.push('各类型信号接近，判定倾向性不强');
+  }
+
+  return {
+    type: top.type,
+    label: REL_TYPES[top.type].label,
+    hint: REL_TYPES[top.type].hint,
+    intimacyTitle: REL_TYPES[top.type].intimacyTitle,
+    confidence,
+    scores: ranked,
+    evidence: { positive, negative },
+    caveats
+  };
+}
+
+// ============================================================================
 // 主入口
 // ============================================================================
 
@@ -1177,11 +1362,13 @@ function analyze(messages) {
   const temporal = analyzeTemporal(annotated);
   const keywords = analyzeKeywords(annotated);
   const stages = analyzeStages(dated, sentiment.daily);
-  const intimacy = calculateIntimacy(interaction, sentiment, temporal, keywords);
   const deepDive = analyzeDeepDive(annotated, interaction, sentiment, temporal);
   const trends = analyzeTrends(annotated);
+  // 先判定关系类型，再让亲密度措辞与洞察解读跟随判定结果
+  const relationship = classifyRelationship(annotated, { interaction, sentiment, temporal, keywords, deepDive });
+  const intimacy = calculateIntimacy(interaction, sentiment, temporal, keywords, relationship);
   // 核心洞察 = 基础洞察 + 深度洞察与趋势分析中最有代表性的结论
-  const insights = generateInsights(interaction, sentiment, temporal, intimacy, keywords)
+  const insights = generateInsights(interaction, sentiment, temporal, intimacy, keywords, relationship)
     .concat(deepDive.insights.slice(0, 1), trends.insights.slice(0, 2));
 
   const timeRange = dated.length
@@ -1208,6 +1395,7 @@ function analyze(messages) {
     stages,
     deepDive,
     trends,
+    relationship,
     intimacy,
     insights
   };
@@ -1222,6 +1410,7 @@ module.exports = {
   analyzeStages,
   analyzeDeepDive,
   analyzeTrends,
+  classifyRelationship,
   calculateIntimacy,
   generateInsights,
   dateKey,
